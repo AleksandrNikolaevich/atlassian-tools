@@ -310,19 +310,15 @@ class Converter:
         version = urllib.parse.parse_qs(m.group(4) or "").get("version", [""])[0]
         key = f"{m.group(2)}/{name}@{version}"
         images = self.ctx["images"]
-        new_image = key not in images
-        if new_image:
+        if key not in images:
             images[key] = f"_assets/{self.page.slug}/{self.ctx['next_image']:02d}.{ext}"
             self.ctx["next_image"] += 1
-        path = images[key]
-        if self.ctx["collect"] and (new_image or path in self.ctx.get("missing_images", ())):
-            self.ctx["downloads"][path] = url.replace("/download/thumbnails/", "/download/attachments/")
-        if "used_images" in self.ctx:
-            self.ctx["used_images"][key] = path
+            if self.ctx["collect"]:
+                self.ctx["downloads"][images[key]] = url.replace("/download/thumbnails/", "/download/attachments/")
         width = el.get("width")
         if width and width.isdigit():
-            return f'<img src="{path}" width="{width}" alt="">'
-        return f"![]({path})"
+            return f'<img src="{images[key]}" width="{width}" alt="">'
+        return f"![]({images[key]})"
 
     # ── блочные элементы ──
     def blocks(self, node, nested=False):
@@ -817,13 +813,20 @@ def resolve_links(page, pages, ctx):
     page.md = re.sub(r"@@LS@@(.*?)@@LM@@(.*?)@@LE@@", repl, page.md, flags=re.S)
 
 
-def relink_wiki_pages(text, path, new_paths, base):
-    """Заменяет ссылки на вики, ведущие на добавленные страницы, относительными."""
+def relink_existing(out, keep, new_paths, base):
+    """В документах keep заменяет ссылки на вики, ведущие на добавленные страницы, относительными."""
     link_re = re.compile(r"\(" + re.escape(base) + r"/pages/viewpage\.action\?pageId=(\d+)(?:#[^)\s]*)?\)")
+    for path in keep.values():
+        full = os.path.join(out, path)
+        with open(full, encoding="utf-8") as f:
+            text = f.read()
 
-    def repl(m):
-        if m.group(1) not in new_paths:
-            return m.group(0)
-        return "(" + rel_link(path, new_paths[m.group(1)]) + ")"
+        def repl(m):
+            if m.group(1) not in new_paths:
+                return m.group(0)
+            return "(" + rel_link(path, new_paths[m.group(1)]) + ")"
 
-    return link_re.sub(repl, text)
+        updated = link_re.sub(repl, text)
+        if updated != text:
+            with open(full, "w", encoding="utf-8") as f:
+                f.write(updated)
