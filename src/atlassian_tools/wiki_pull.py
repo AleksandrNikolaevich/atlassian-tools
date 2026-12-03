@@ -1,8 +1,8 @@
 """Перенос правок из вики в markdown-документы (команда `wiki-sync pull`).
 
-Для каждой изменённой страницы берутся две её версии из вики: та, с которой документ сверен
-(wiki_version), и текущая. Обе конвертируются в markdown одним и тем же конвертером, и разница между
-ними накладывается на документ трёхсторонним слиянием (git merge-file). Поэтому:
+Текущая версия из вики конвертируется в markdown. Базой для трёхстороннего слияния служит markdown,
+сохранённый при предыдущем pull. Если базы ещё нет, используется историческая версия wiki_version.
+Поэтому:
   * в документ попадает только то, что изменили в вики;
   * правки, сделанные в репозитории, сохраняются;
   * если одно и то же место меняли и там, и там — в документе остаются метки конфликта.
@@ -20,8 +20,9 @@ from collections import Counter
 
 from bs4 import BeautifulSoup
 
+from . import wiki_state
 from .confluence import WikiError, page_url
-from .convert import (Converter, Page, front_matter, relink_existing, resolve_anchors, resolve_links, slugify, tidy,
+from .convert import (Converter, Page, front_matter, relink_wiki_pages, resolve_anchors, resolve_links, slugify, tidy,
                       unique_slug)
 
 CONFLICT_RE = re.compile(r"^(<<<<<<<|>>>>>>>) ", re.M)
@@ -39,7 +40,7 @@ def join(*parts):
 def new_ctx(base, paths, collect):
     """Контекст конвертера: paths — wiki_page_id -> путь документа, на который можно сослаться."""
     return {"base": base, "stats": Counter(), "extra_paths": paths,
-            "images": {}, "next_image": 1, "collect": collect, "downloads": {}}
+            "images": {}, "next_image": 1, "collect": collect, "downloads": {}, "used_images": {}}
 
 
 def prepare(html, base_url):
@@ -134,9 +135,7 @@ def fetch_version(wiki, pid, version=None):
 def download(wiki, full, downloads):
     for rel, url in downloads.items():
         dst = os.path.join(os.path.dirname(full), rel)
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        with open(dst, "wb") as f:
-            f.write(wiki.download(url))
+        wiki_state.write(dst, wiki.download(url))
 
 
 # ───────────────────────── изменённые страницы ─────────────────────────
@@ -156,44 +155,56 @@ def pull_page(wiki, root, pid, doc, docs, page_info, opts):
     existing = [int(m.group(1)) for n in (os.listdir(asset_dir) if os.path.isdir(asset_dir) else [])
                 for m in [re.match(r"(\d+)\.", n)] if m]
 
+    if not opts.theirs and not doc["version"]:
+        return f"ПРОПУЩЕН {shown}: нет wiki_version — сверьте документ вручную и выполните wiki-sync accept {pid}"
+
     ctx = new_ctx(wiki.base, {p: d["path"] for p, d in docs.items()}, False)
     new_data, new_html = fetch_version(wiki, pid)
+    version = str((new_data.get("version") or {}).get("number") or page_info["version"])
     new_title = new_data.get("title", doc["title"])
+    snapshot = None if opts.theirs else wiki_state.load(root, pid, doc["version"])
     notes = []
-    if opts.theirs:
-        ctx["next_image"], ctx["collect"] = max(existing, default=0) + 1, True
-        theirs = to_markdown(pid, new_title, new_html, path, slug, ctx)
-        merged, conflicts = theirs, 0
-        notes.append("текст заменён версией из вики целиком, без слияния")
-    else:
-        if not doc["version"]:
-            return f"ПРОПУЩЕН {shown}: нет wiki_version — сверьте документ вручную и выполните wiki-sync accept {pid}"
+    if snapshot:
+        base = snapshot["markdown"]
+        ctx["images"].update(snapshot["images"])
+        ctx["missing_images"] = {rel for rel in ctx["images"].values()
+                                 if not os.path.isfile(os.path.join(os.path.dirname(full), rel))}
+    elif not opts.theirs:
         old_data, old_html = fetch_version(wiki, pid, doc["version"])
         base = to_markdown(pid, old_data.get("title", doc["title"]), old_html, path, slug, ctx)
         if existing and len(ctx["images"]) != len(existing):
             notes.append(f"картинок в прежней версии страницы {len(ctx['images'])}, а в копии {len(existing)} — "
                          "проверьте картинки в изменённых местах")
-        ctx["next_image"], ctx["collect"] = max(existing + [len(ctx["images"])], default=0) + 1, True
-        theirs = to_markdown(pid, new_title, new_html, path, slug, ctx)
-        if base == theirs:
-            merged, conflicts = ours, 0
-            notes.append("текст страницы не изменился (правили оформление, метки или вложения)")
-        else:
-            merged, conflicts = merge3(ours, base, theirs,
-                                       ["репозиторий", f"вики, версия {doc['version']}", f"вики, версия {page_info['version']}"])
+    reserved = [int(os.path.basename(rel).split(".", 1)[0]) for rel in ctx["images"].values()]
+    ctx.update(next_image=max(existing + reserved, default=0) + 1, collect=True, used_images={})
+    theirs = to_markdown(pid, new_title, new_html, path, slug, ctx)
+    conflicts = 0
+    if opts.theirs:
+        merged = theirs
+        notes.append("текст заменён версией из вики целиком, без слияния")
+    elif base == theirs:
+        merged = ours
+        notes.append("текст страницы не изменился (правили оформление, метки или вложения)")
+    elif ours == base:
+        merged = theirs
+    else:
+        merged, conflicts = merge3(ours, base, theirs,
+                                   ["репозиторий", f"вики, версия {doc['version']}", f"вики, версия {version}"])
     if conflicts:
         notes.append(f"КОНФЛИКТОВ: {conflicts} — найдите метки <<<<<<< в файле и выберите нужный вариант")
 
-    head = set_field(head, "wiki_version", page_info["version"])
+    head = set_field(head, "wiki_version", version)
     if new_title != doc["title"]:
         head = set_field(head, "title", new_title)
         notes.append(f"страница переименована: «{doc['title']}» → «{new_title}» (файл не переименован)")
-    if page_info["parent"] and doc["parent"] and page_info["parent"] != doc["parent"]:
+    parent = doc["parent"]
+    if page_info["parent"] and parent and page_info["parent"] != parent:
+        parent = page_info["parent"]
         head = set_field(head, "wiki_parent_id", page_info["parent"])
         notes.append("страница перенесена под другого родителя (файл не перемещён)")
 
     downloads = {rel: url for rel, url in ctx["downloads"].items() if rel in merged}
-    summary = f"{shown}: версия {doc['version'] or '—'} → {page_info['version']}, {page_info['when']}, {page_info['by']}"
+    summary = f"{shown}: версия {doc['version'] or '—'} → {version}, {page_info['when']}, {page_info['by']}"
     if opts.dry_run:
         diff = "".join(difflib.unified_diff(ours.splitlines(True), merged.splitlines(True), "репозиторий", "после переноса", n=2))
         notes.append(f"новых картинок: {len(downloads)}")
@@ -201,8 +212,11 @@ def pull_page(wiki, root, pid, doc, docs, page_info, opts):
     download(wiki, full, downloads)
     if downloads:
         notes.append(f"новых картинок: {len(downloads)}")
-    with open(full, "w", encoding="utf-8") as f:
-        f.write(f"{head}\n---\n\n{merged}")
+    wiki_state.save(root, pid, version, theirs, ctx["used_images"])
+    wiki_state.write(full, f"{head}\n---\n\n{merged}".encode("utf-8"))
+    if doc["version"] != version:
+        wiki_state.discard(root, pid, doc["version"])
+    doc.update(title=new_title, version=version, parent=parent)
     return summary + "".join(f"\n  - {n}" for n in notes)
 
 
@@ -212,7 +226,7 @@ def pull(wiki, root, docs, pages, ids, opts):
     for pid in ids:
         try:
             line = pull_page(wiki, root, pid, docs[pid], docs, pages[pid], opts)
-        except (PullError, WikiError) as e:  # ошибка одной страницы не должна останавливать остальные
+        except (PullError, WikiError, wiki_state.StateError, OSError) as e:
             line = f"ОШИБКА {opts.prefix}{docs[pid]['path']}: {e}"
         if line.startswith(("ОШИБКА", "ПРОПУЩЕН")) or "КОНФЛИКТОВ" in line:
             problems += 1
@@ -230,7 +244,7 @@ def md_files(root):
                 yield os.path.relpath(os.path.join(base, name), root).replace(os.sep, "/")
 
 
-def promote_to_folder(root, path):
+def promote_to_folder(root, path, docs):
     """Документ получил дочерний: имя.md -> имя/README.md, картинки и ссылки переносятся следом."""
     folder, slug = os.path.dirname(path), os.path.basename(path)[:-3]
     new, old_assets, new_assets = join(folder, slug, "README.md"), join(folder, "_assets", slug), join(folder, slug, "_assets", slug)
@@ -240,10 +254,11 @@ def promote_to_folder(root, path):
         os.makedirs(os.path.dirname(os.path.join(root, new_assets)), exist_ok=True)
         os.rename(os.path.join(root, old_assets), os.path.join(root, new_assets))
 
+    bases = {info["path"]: (pid, info["version"]) for pid, info in docs.items()}
+    if path in bases:
+        bases[new] = bases.pop(path)
     for doc in md_files(root):
         base_dir = folder if doc == new else os.path.dirname(doc)  # ссылки в перенесённом файле писались от старой папки
-        with open(os.path.join(root, doc), encoding="utf-8") as f:
-            text = f.read()
 
         def repl(m):
             dest = m.group(2)
@@ -261,10 +276,7 @@ def promote_to_folder(root, path):
             rel = rel.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
             return m.group(1) + rel + sep + frag
 
-        updated = LINK_RE.sub(repl, text)
-        if updated != text:
-            with open(os.path.join(root, doc), "w", encoding="utf-8") as f:
-                f.write(updated)
+        wiki_state.rewrite(root, doc, lambda text: LINK_RE.sub(repl, text), *bases.get(doc, ()))
     return new
 
 
@@ -315,7 +327,7 @@ def import_new(wiki, root, docs, new_pages, opts):
         return problems
     for item in plan.values():  # сначала превращаем родителей в папки: от этого зависят пути и ссылки
         if item["promote"] and os.path.isfile(os.path.join(root, item["promote"])):
-            new_parent = promote_to_folder(root, item["promote"])
+            new_parent = promote_to_folder(root, item["promote"], docs)
             for doc in docs.values():
                 if doc["path"] == item["promote"]:
                     doc["path"] = new_parent
@@ -328,21 +340,24 @@ def import_new(wiki, root, docs, new_pages, opts):
         try:
             ctx = new_ctx(wiki.base, paths, True)
             data, html = fetch_version(wiki, pid)
+            version = str((data.get("version") or {}).get("number") or page["version"])
             title = data.get("title", page["title"])
             body = to_markdown(pid, title, html, item["path"], item["slug"], ctx)
             full = os.path.join(root, item["path"])
-            os.makedirs(os.path.dirname(full), exist_ok=True)
             download(wiki, full, ctx["downloads"])
-            head = front_matter({"title": title, "wiki_page_id": pid, "wiki_version": page["version"],
+            head = front_matter({"title": title, "wiki_page_id": pid, "wiki_version": version,
                                  "wiki_parent_id": page["parent"], "wiki_url": page_url(wiki.base, pid)})
-            with open(full, "w", encoding="utf-8") as f:
-                f.write(f"{head}\n\n{body}")
+            wiki_state.save(root, pid, version, body, ctx["used_images"])
+            wiki_state.write(full, f"{head}\n\n{body}".encode("utf-8"))
             created[pid] = item["path"]
             print(f"[{n}/{len(plan)}] НОВЫЙ {opts.prefix}{item['path']} — «{title}», {page['when']}, {page['by']}; "
                   f"картинок: {len(ctx['downloads'])}", flush=True)
-        except (PullError, WikiError) as e:
+        except (PullError, WikiError, OSError) as e:
             problems += 1
             print(f"[{n}/{len(plan)}] ОШИБКА новая страница «{page['title']}» ({pid}): {e}", flush=True)
     if created:  # ссылки на вики, ведущие на добавленные страницы, становятся относительными
-        relink_existing(root, {p: d["path"] for p, d in docs.items()}, created, wiki.base)
+        for pid, doc in docs.items():
+            path = doc["path"]
+            wiki_state.rewrite(root, path, lambda text: relink_wiki_pages(text, path, created, wiki.base),
+                               pid, doc["version"])
     return problems

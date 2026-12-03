@@ -22,6 +22,7 @@
 check: код возврата 0 — расхождений нет, 1 — есть, 2 — ошибка доступа к вики.
 """
 import argparse
+from contextlib import nullcontext
 import datetime
 import os
 import re
@@ -29,7 +30,7 @@ import shutil
 import sys
 import urllib.parse
 
-from . import config, wiki_pull
+from . import config, wiki_pull, wiki_state
 from .confluence import Wiki, WikiError, diff_url, page_url
 
 OUT = config.folder("WIKI_DIR", "wiki")
@@ -165,6 +166,7 @@ def cmd_accept(wiki, args):
     for pid in ids:
         if pid in pages and pages[pid]["version"] != docs[pid]["version"]:
             set_version(docs[pid]["path"], pages[pid]["version"])
+            wiki_state.discard(OUT, pid, docs[pid]["version"])
             print(f"{PREFIX}{docs[pid]['path']}: версия {docs[pid]['version'] or '—'} → {pages[pid]['version']}")
     return 0
 
@@ -194,7 +196,6 @@ def cmd_pull(wiki, args):
         if full:
             cleanup(wiki, docs, pages, args.dry_run)
         return 0
-    os.makedirs(OUT, exist_ok=True)
     problems = wiki_pull.pull(wiki, OUT, docs, pages, ids, args)
     if new_pages:
         problems += wiki_pull.import_new(wiki, OUT, docs, new_pages, args)
@@ -259,20 +260,17 @@ def doc_files(path):
 def remove_docs(paths):
     """Удаляет документы с картинками и снимает ссылки на них в остальных документах (текст остаётся)."""
     removed = set(paths)
+    bases = {doc["path"]: (pid, doc["version"]) for pid, doc in read_docs().items()}
     for path in paths:
         for target in doc_files(path)[0]:
             full = os.path.join(OUT, target)
             shutil.rmtree(full) if os.path.isdir(full) else os.remove(full)
+        if path in bases:
+            wiki_state.discard(OUT, *bases[path])
     for doc in wiki_pull.md_files(OUT):
-        full = os.path.join(OUT, doc)
-        with open(full, encoding="utf-8") as f:
-            text = f.read()
-        updated = MD_LINK_RE.sub(
+        wiki_state.rewrite(OUT, doc, lambda text: MD_LINK_RE.sub(
             lambda m: m.group(2) if m.group(3) and not m.group(1) and link_target(doc, m.group(3)) in removed
-            else m.group(0), text)
-        if updated != text:
-            with open(full, "w", encoding="utf-8") as f:
-                f.write(updated)
+            else m.group(0), text), *bases.get(doc, ()))
 
 
 def confirm(question):
@@ -363,9 +361,12 @@ def main():
     p.add_argument("--dry-run", action="store_true", help="только показать список")
     args = ap.parse_args()
     try:
-        wiki = Wiki(args.insecure)
-        code = {"check": cmd_check, "accept": cmd_accept, "pull": cmd_pull, "clean": cmd_clean}[args.cmd](wiki, args)
-    except WikiError as e:
+        readonly = args.cmd == "check" or getattr(args, "dry_run", False)
+        with nullcontext() if readonly else wiki_state.lock(OUT):
+            wiki = Wiki(args.insecure)
+            command = {"check": cmd_check, "accept": cmd_accept, "pull": cmd_pull, "clean": cmd_clean}[args.cmd]
+            code = command(wiki, args)
+    except (WikiError, wiki_state.StateError) as e:
         print(f"Ошибка: {e}", file=sys.stderr)
         code = 2
     except KeyboardInterrupt:
