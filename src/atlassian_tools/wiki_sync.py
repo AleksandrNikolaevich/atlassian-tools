@@ -180,11 +180,9 @@ def cmd_pull(wiki, args):
         ids = [pid for pid in args.ids if pid in pages and (pages[pid]["version"] != docs[pid]["version"] or args.theirs)]
         new_pages = {}
     else:
-        if args.theirs:
-            raise WikiError("--theirs применяется только к указанным страницам: wiki-sync pull <id> --theirs")
         pages = scope_pages(wiki)
         ids = [pid for pid in sorted(docs, key=lambda p: docs[p]["path"])
-               if pid in pages and pages[pid]["version"] != docs[pid]["version"]]
+               if pid in pages and (pages[pid]["version"] != docs[pid]["version"] or args.theirs)]
         new_pages = {} if args.no_new else {pid: page for pid, page in pages.items() if pid not in docs}
     full = not args.ids and not args.no_clean  # уборка — только при полной синхронизации
     if not docs and new_pages:
@@ -358,7 +356,8 @@ def main():
     p.add_argument("--no-new", action="store_true", help="не добавлять новые страницы вики")
     p.add_argument("--no-clean", action="store_true", help="не предлагать удаление лишних документов и картинок")
     p.add_argument("--theirs", action="store_true",
-                   help="заменить текст документа версией из вики целиком, без слияния (только для указанных страниц)")
+                   help="заменить текст версией из вики, включая страницы с совпадающей версией "
+                        "(для указанных страниц или всей области синхронизации)")
     p = sub.add_parser("clean", help="предложить удаление документов удалённых страниц и картинок без ссылок")
     p.add_argument("--dry-run", action="store_true", help="только показать список")
     args = ap.parse_args()
