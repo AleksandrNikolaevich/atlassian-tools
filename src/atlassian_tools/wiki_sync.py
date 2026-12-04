@@ -26,6 +26,7 @@ import datetime
 import os
 import re
 import shutil
+import subprocess
 import sys
 import urllib.parse
 
@@ -208,10 +209,23 @@ def cmd_pull(wiki, args):
     return 1 if problems else 0
 
 
+def after_sync():
+    script = config.get("WIKI_AFTER_SYNC")
+    if not script:
+        return
+    try:
+        subprocess.run([sys.executable, os.path.join(config.ROOT, script)], cwd=config.ROOT, check=True)
+    except subprocess.CalledProcessError as error:
+        raise WikiError(f"Синхронизация завершена. Скрипт {script} вернул код {error.returncode}.") from error
+    except OSError as error:
+        raise WikiError(f"Синхронизация завершена. Ошибка запуска {script}: {error}") from error
+
+
 def cmd_clean(wiki, args):
     deleted = cleanup(wiki, read_docs(), scope_pages(wiki), args.dry_run)
     if deleted:
         print(f"\nУдалено: {deleted}. Просмотрите изменения (git status).")
+        after_sync()
     return 0
 
 
@@ -364,6 +378,8 @@ def main():
     try:
         wiki = Wiki(args.insecure)
         code = {"check": cmd_check, "accept": cmd_accept, "pull": cmd_pull, "clean": cmd_clean}[args.cmd](wiki, args)
+        if args.cmd == "pull" and code == 0 and not args.dry_run:
+            after_sync()
     except WikiError as e:
         print(f"Ошибка: {e}", file=sys.stderr)
         code = 2
